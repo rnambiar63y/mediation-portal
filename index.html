@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" /
+  <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Kasaragod Court-Annexed Mediation Portal</title>
   <link rel="icon" type="image/png" href="./icon-192.png" />
@@ -476,7 +476,7 @@
     </div>
   </div>
 
-  <!-- ROLE-FILTERED USER MANUAL MODAL (No Developer Portions 2 & 3) -->
+  <!-- ROLE-FILTERED USER MANUAL MODAL -->
   <div id="manualModal" class="fixed inset-0 z-50 hidden bg-slate-900/60 flex items-center justify-center p-4 no-print">
     <div class="bg-white rounded-2xl max-w-xl w-full max-h-[85vh] overflow-y-auto p-5 space-y-4 shadow-2xl">
       <div class="flex items-center justify-between border-b pb-2">
@@ -488,6 +488,10 @@
   </div>
 
   <script>
+    // --- 0. OPTIONAL DEFAULT FIREBASE CONFIG (Leave "" to configure via Admin Sync Modal, or paste your URL & Web API Key for automatic multi-device sync) ---
+    const DEFAULT_FIREBASE_URL = "";
+    const DEFAULT_FIREBASE_API_KEY = "";
+
     // --- 1. GROUNDED REGISTER DATA (Kasaragod Mediation Register 2026 - 14 Cases) ---
     const INITIAL_CASES = [
       { folio: "1", mediator: "", court: "JFCM Kasaragod", caseNo: "MC 32/2026", petitioner: "Nafeesath Shyma", petAdv: "Brinda Raj K", petContact: "9846000000", respondent: "Haneefa M", respAdv: "Zakir Ahammed", respContact: "9895105313", refDate: "2026-05-21", firstDate: "2026-05-25", postingDate: "2026-08-20", returnDate: "2026-08-20", status: "Pending", nextDate: "2026-05-25", notes: "First appearance scheduled at Kasaragod Mediation Centre", postings: [] },
@@ -596,6 +600,8 @@
     const FB_URL_KEY = "kasaragod_mediation_firebase_url";
     const FB_KEY_STORAGE = "kasaragod_mediation_firebase_apikey";
     let fbIdToken = null;
+    let fbTokenIssuedAt = 0;
+    const TOKEN_MAX_AGE_MS = 50 * 60 * 1000;
     const SESSION_KEY = "kasaragod_mediation_session_v3";
     const LANG_KEY = "kasaragod_mediation_lang_v3";
 
@@ -680,17 +686,28 @@
     }
 
     function getFirebaseUrl() {
-      try { return (localStorage.getItem(FB_URL_KEY) || "").trim().replace(/\/+$/, ""); } catch (e) { return ""; }
+      try {
+        const saved = (localStorage.getItem(FB_URL_KEY) || "").trim().replace(/\/+$/, "");
+        return saved || DEFAULT_FIREBASE_URL.trim().replace(/\/+$/, "");
+      } catch (e) {
+        return DEFAULT_FIREBASE_URL.trim().replace(/\/+$/, "");
+      }
     }
 
     function getFirebaseApiKey() {
-      try { return (localStorage.getItem(FB_KEY_STORAGE) || "").trim(); } catch (e) { return ""; }
+      try {
+        const saved = (localStorage.getItem(FB_KEY_STORAGE) || "").trim();
+        return saved || DEFAULT_FIREBASE_API_KEY.trim();
+      } catch (e) {
+        return DEFAULT_FIREBASE_API_KEY.trim();
+      }
     }
 
-    async function ensureFirebaseToken(apiKeyOverride) {
+    async function ensureFirebaseToken(apiKeyOverride, forceRefresh = false) {
       const key = (apiKeyOverride !== undefined ? apiKeyOverride : getFirebaseApiKey()).trim();
       if (!key) return "";
-      if (fbIdToken && apiKeyOverride === undefined) return fbIdToken;
+      const isFresh = fbIdToken && (Date.now() - fbTokenIssuedAt < TOKEN_MAX_AGE_MS);
+      if (!forceRefresh && apiKeyOverride === undefined && isFresh) return fbIdToken;
       const res = await fetch("https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=" + encodeURIComponent(key), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -701,13 +718,24 @@
         throw new Error((data.error && data.error.message) || "Firebase Auth failed (enable Anonymous Sign-In)");
       }
       fbIdToken = data.idToken;
+      fbTokenIssuedAt = Date.now();
       return fbIdToken;
     }
 
-    async function buildDbEndpoint(urlOverride, apiKeyOverride, nodePath = "cases") {
+    async function buildDbEndpoint(urlOverride, apiKeyOverride, nodePath = "cases", forceRefresh = false) {
       const url = (urlOverride !== undefined ? urlOverride : getFirebaseUrl()).trim().replace(/\/+$/, "");
-      const token = await ensureFirebaseToken(apiKeyOverride);
+      const token = await ensureFirebaseToken(apiKeyOverride, forceRefresh);
       return token ? `${url}/${nodePath}.json?auth=${encodeURIComponent(token)}` : `${url}/${nodePath}.json`;
+    }
+
+    async function fetchFirebaseWithRetry(nodePath, options = {}, urlOverride, apiKeyOverride) {
+      let endpoint = await buildDbEndpoint(urlOverride, apiKeyOverride, nodePath, false);
+      let res = await fetch(endpoint, options);
+      if (res.status === 401 && (apiKeyOverride !== undefined ? apiKeyOverride : getFirebaseApiKey())) {
+        endpoint = await buildDbEndpoint(urlOverride, apiKeyOverride, nodePath, true);
+        res = await fetch(endpoint, options);
+      }
+      return res;
     }
 
     function updateSyncIndicator(state, customText) {
@@ -734,8 +762,7 @@
       }
       try {
         try {
-          const setEp = await buildDbEndpoint(undefined, undefined, "settings");
-          const setRes = await fetch(setEp);
+          const setRes = await fetchFirebaseWithRetry("settings");
           if (setRes.ok) {
             const sData = await setRes.json();
             if (sData && typeof sData === "object") {
@@ -748,8 +775,7 @@
             }
           }
         } catch (e) {}
-        const endpoint = await buildDbEndpoint(undefined, undefined, "cases");
-        const res = await fetch(endpoint);
+        const res = await fetchFirebaseWithRetry("cases");
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
@@ -787,8 +813,7 @@
       const url = getFirebaseUrl();
       if (!url) return false;
       try {
-        const endpoint = await buildDbEndpoint();
-        const res = await fetch(endpoint, {
+        const res = await fetchFirebaseWithRetry("cases", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(cases)
@@ -1668,16 +1693,22 @@ Signature of Petitioner          Signature of Respondent          Signature of M
       }
       try {
         fbIdToken = null;
-        const endpoint = await buildDbEndpoint(raw, apiKey);
-        const r = await fetch(endpoint);
-        if (!r.ok) throw new Error("HTTP " + r.status);
+        fbTokenIssuedAt = 0;
+        const r = await fetchFirebaseWithRetry("cases", {}, raw, apiKey);
+        if (!r.ok) throw new Error("Read failed (HTTP " + r.status + ")");
+        const w = await fetchFirebaseWithRetry("_healthcheck", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ checkedAt: new Date().toISOString() })
+        }, raw, apiKey);
+        if (!w.ok) throw new Error("Read OK, but Write blocked by Rules (HTTP " + w.status + ")");
         try {
           localStorage.setItem(FB_URL_KEY, raw);
           if (apiKey) localStorage.setItem(FB_KEY_STORAGE, apiKey);
           else localStorage.removeItem(FB_KEY_STORAGE);
         } catch (e) {}
         resBox.className = "text-xs p-3 rounded-xl border bg-emerald-50 border-emerald-200 text-emerald-800";
-        resBox.textContent = "Connected! Click 'Push All Cases to Firebase' if initializing the database.";
+        resBox.textContent = "Read & Write Verified! Click 'Push All Cases to Firebase' if initializing the database.";
         resBox.classList.remove("hidden");
         updateSyncIndicator("live", apiKey ? "Firebase Secure" : "Firebase Live");
       } catch (err) {
@@ -1700,6 +1731,7 @@ Signature of Petitioner          Signature of Respondent          Signature of M
 
     function disconnectFirebase() {
       fbIdToken = null;
+      fbTokenIssuedAt = 0;
       try { localStorage.removeItem(FB_URL_KEY); localStorage.removeItem(FB_KEY_STORAGE); } catch (e) {}
       document.getElementById("firebaseUrlInput").value = "";
       document.getElementById("firebaseApiKeyInput").value = "";
@@ -1707,7 +1739,7 @@ Signature of Petitioner          Signature of Respondent          Signature of M
       showToast("Switched to Local Mode.");
     }
 
-    // --- 11. ROLE-SPECIFIC USER MANUAL MODAL (Developer Sections 2 & 3 Removed) ---
+    // --- 11. ROLE-SPECIFIC USER MANUAL MODAL ---
     function openManualModal() {
       const body = document.getElementById("manualModalBody");
       const titleEl = document.getElementById("t-manTitle");
@@ -1718,8 +1750,8 @@ Signature of Petitioner          Signature of Respondent          Signature of M
           <div class="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
             <h4 class="font-bold text-[#0f2244]">1. General Portal Access &amp; Navigation</h4>
             <p>• Select your assigned role card on the home screen (<b>Admin</b>, <b>Mediator</b>, <b>Advocate</b>, or <b>Party / Client</b>).<br>
-            • Switch languages anytime between <b>English (EN)</b>, <b>Malayalam (മലയാളം)</b>, and <b>Kannada (ಕನ್ನಡ)</b> from the top bar.<br>
-            • Typed passcodes and PINs are displayed clearly so you can verify your entry before signing in.</p>
+- Switch languages anytime between <b>English (EN)</b>, <b>Malayalam (മലയാളം)</b>, and <b>Kannada (ಕನ್ನಡ)</b> from the top bar.<br>
+- Typed passcodes and PINs are displayed clearly so you can verify your entry before signing in.</p>
           </div>
         `;
       } else if (session.role === "admin") {
@@ -1728,8 +1760,8 @@ Signature of Petitioner          Signature of Respondent          Signature of M
           <div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200 space-y-1.5">
             <h4 class="font-bold text-indigo-950">Admin Register &amp; Operations</h4>
             <p>• <b>Manage Cases:</b> Add new Register No. VI entries, assign mediators, and update session dates.<br>
-            • <b>PIN &amp; Access Settings:</b> Update staff, advocate, and individual mediator PINs via <b>PIN Settings</b>.<br>
-            • <b>Reports &amp; Intimation:</b> Use <b>Print A4 Register</b>, <b>Export CSV</b>, or send sitting notices via <b>WhatsApp</b>.</p>
+- <b>PIN &amp; Access Settings:</b> Update staff, advocate, and individual mediator PINs via <b>PIN Settings</b>.<br>
+- <b>Reports &amp; Intimation:</b> Use <b>Print A4 Register</b>, <b>Export CSV</b>, or send sitting notices via <b>WhatsApp</b>.</p>
           </div>
         `;
       } else if (session.role === "mediator") {
@@ -1738,9 +1770,9 @@ Signature of Petitioner          Signature of Respondent          Signature of M
           <div class="p-3 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1.5">
             <h4 class="font-bold text-emerald-950">Mediator Operations &amp; Quarterly Honorarium</h4>
             <p>• <b>Effective Postings:</b> Open any assigned case and log each sitting date. Tick <b>Effective Posting</b> only when <b>both parties are present and mediated</b>.<br>
-            • <b>Remuneration Rules (HC &amp; Lower Courts):</b> <b>₹4,500</b> for each <b>Settled</b> case; <b>₹1,500</b> for a <b>Not Settled</b> case with <b>3 or more effective postings</b> (₹0 if fewer than 3 effective postings).<br>
-            • <b>Quarterly Claim Statement:</b> Select the Quarter and Year in the top summary panel and click <b>Print Claim Statement</b> to generate an A4 claim sheet.<br>
-            • <b>Settlement &amp; Intimation:</b> Use <b>Section 89 Draft</b> (with voice dictation) and <b>WhatsApp Intimation</b> to notify parties.</p>
+- <b>Remuneration Rules (HC &amp; Lower Courts):</b> <b>₹4,500</b> for each <b>Settled</b> case; <b>₹1,500</b> for a <b>Not Settled</b> case with <b>3 or more effective postings</b> (₹0 if fewer than 3 effective postings).<br>
+- <b>Quarterly Claim Statement:</b> Select the Quarter and Year in the top summary panel and click <b>Print Claim Statement</b> to generate an A4 claim sheet.<br>
+- <b>Settlement &amp; Intimation:</b> Use <b>Section 89 Draft</b> (with voice dictation) and <b>WhatsApp Intimation</b> to notify parties.</p>
           </div>
         `;
       } else if (session.role === "advocate") {
@@ -1749,7 +1781,7 @@ Signature of Petitioner          Signature of Respondent          Signature of M
           <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-1.5">
             <h4 class="font-bold text-amber-950">Advocate Case Access</h4>
             <p>• View all mediation matters in which you appear as Petitioner or Respondent Counsel.<br>
-            • Check upcoming mediation sitting dates, court posting dates, and add counsel remarks inside each case.</p>
+- Check upcoming mediation sitting dates, court posting dates, and add counsel remarks inside each case.</p>
           </div>
         `;
       } else if (session.role === "party") {
@@ -1758,7 +1790,7 @@ Signature of Petitioner          Signature of Respondent          Signature of M
           <div class="p-3 rounded-xl bg-sky-50 border border-sky-200 space-y-1.5">
             <h4 class="font-bold text-sky-950">Viewing Your Mediation Case Status</h4>
             <p>• View your assigned Mediator, current mediation status, and next scheduled sitting date at the Kasaragod Mediation Centre.<br>
-            • Please appear on time on your scheduled sitting date along with your counsel.</p>
+- Please appear on time on your scheduled sitting date along with your counsel.</p>
           </div>
         `;
       }
@@ -1848,8 +1880,7 @@ Signature of Petitioner          Signature of Respondent          Signature of M
       const url = getFirebaseUrl();
       if (url) {
         try {
-          const ep = await buildDbEndpoint(undefined, undefined, "settings");
-          await fetch(ep, {
+          await fetchFirebaseWithRetry("settings", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(appSettings)
